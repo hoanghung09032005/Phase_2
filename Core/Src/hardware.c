@@ -26,7 +26,7 @@ void System_Init(void) {
     GPIOC->PUPDR |= (1U << 0) | (1U << 2) | (1U << 4) | (1U << 6) | (1U << 8);
 
     // MOTOR
-    // Động cơ (Băm xung PWM): Chân PA8 (Trái) và PA11 (Phải)
+    // Động cơ (Băm xung PWM): Chân PA11 (Trái) và PA8 (Phải)
     GPIOA->MODER &= ~(GPIO_MODER_MODER8_Msk | GPIO_MODER_MODER11_Msk);
     GPIOA->MODER |= (2U << 16) | (2U << 22);
     GPIOA->AFR[1] |= (1U << 0) | (1U << 12); // AF1 = TIM1 cho PA8 và PA11
