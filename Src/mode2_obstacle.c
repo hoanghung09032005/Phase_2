@@ -8,7 +8,7 @@ static float Kp = 42.0f;
 static float Ki = 0.0f;
 static float Kd = 120.0f;
 
-#define AUTO_MIN_BASE_SPEED      300
+#define AUTO_MIN_BASE_SPEED      350
 #define AUTO_MAX_BASE_SPEED      600
 #define DEFAULT_BASE_SPEED       350
 
@@ -21,14 +21,17 @@ static float Kd = 120.0f;
 #define AVOID_SAFETY_TIMEOUT     300     /* 3 seconds - dò lại line sau khi né xong */
 
 /* ==================================================================
- * THÔNG SỐ NÉ VẬT CẢN (Đã cập nhật: Rẽ 1s, Tiến ngang 2s)
+ * THÔNG SỐ NÉ VẬT CẢN (Tránh hình Tam Giác / Đi thẳng / Quặt về gắt)
  * ================================================================== */
-#define AVOID_PIVOT_SPEED         500    /* Tốc độ xoay (tăng lực để thắng ma sát) */
-#define AVOID_SPEED               350    /* Tốc độ tiến ngang và tiến dò line */
+#define AVOID_PIVOT_SPEED         500    /* Tốc độ bẻ lái (PWM mạnh để thắng ma sát) */
+#define AVOID_SPEED               350    /* Tốc độ tiến chéo và tiến dò line */
 
-#define AVOID_PIVOT_CYCLES        100    /* 100 tick = 1000 ms = 1 giây xoay (Dùng chung 2 lần rẽ) */
-#define AVOID_WAIT_CYCLES         100    /* 100 tick = 1000 ms = 1 giây dừng tĩnh */
-#define AVOID_FORWARD_SIDE_CYCLES 200    /* 200 tick = 2000 ms = 2 giây tiến ngang */
+/* Lần 1 lách ra góc mỏng, lần 2 quặt về góc cực gắt */
+#define AVOID_PIVOT_OUT_CYCLES    30     /* Lần 1: 300 ms (Góc mỏng lách ra ngoài) */
+#define AVOID_PIVOT_BACK_CYCLES   40     /* Lần 2: 400 ms (Góc cực gắt để đâm chéo sâu vào vạch) */
+
+#define AVOID_WAIT_CYCLES         100    /* 1000 ms = 1 giây dừng tĩnh để triệt tiêu ly tâm */
+#define AVOID_FORWARD_SIDE_CYCLES 200    /* 2000 ms = 2 giây tiến chéo qua vật cản */
 /* ================================================================== */
 
 #define SERVO_CENTER_DEG          90
@@ -56,6 +59,12 @@ static volatile int airborne_count = 0;
 #define CORNER_CONFIRM_TICKS       2
 #define CORNER_TURN_TICKS         60
 #define CORNER_PIVOT_SPEED        320
+
+/* ==================================================================
+ * THỜI GIAN MÙ (COOLDOWN) SIÊU ÂM
+ * ================================================================== */
+#define AVOID_COOLDOWN_TICKS      150    /* 1.5 giây "mù" siêu âm sau khi về vạch */
+static volatile int avoid_cooldown_timer = 0;
 
 typedef enum {
     CORNER_NONE = 0,
@@ -124,6 +133,7 @@ void Mode2_Obstacle_Init(void)
     avoid_state = AVOID_NONE;
     avoid_timer = 0;
     avoid_turn_dir = 1;
+    avoid_cooldown_timer = 0;
     ping_counter = 0;
     auto_tele_count = 0;
     airborne_count = 0;
@@ -325,12 +335,19 @@ void Mode2_Obstacle_Update(uint8_t raw_state, uint8_t side_left, uint8_t side_ri
     }
 
     if (avoid_state == AVOID_NONE) {
+        /* Trừ dần thời gian mù (nếu có) */
+        if (avoid_cooldown_timer > 0) {
+            avoid_cooldown_timer--;
+        }
+
         if (++ping_counter >= FRONT_PING_DIV) {
             ping_counter = 0;
             HCSR04_RequestMeasurement();
         }
 
-        if (last_distance_cm_x10 > 0 &&
+        /* CHỈ cho phép né vật cản nếu ĐÃ HẾT thời gian mù */
+        if (avoid_cooldown_timer == 0 &&
+            last_distance_cm_x10 > 0 &&
             last_distance_cm_x10 < OBSTACLE_DISTANCE_X10) {
             Set_Motor_Outputs(0, 0);
             PublishMotorLog(0, 0);
@@ -358,7 +375,6 @@ void Mode2_Obstacle_Update(uint8_t raw_state, uint8_t side_left, uint8_t side_ri
                 scan_distance_right_cm_x10 = HCSR04_GetDistance_cm_x10();
                 Servo_SetAngle(SERVO_CENTER_DEG);
             } else if (avoid_timer == SCAN_CENTER_SETTLE_TICK) {
-                /* Đã chờ xong Servo về giữa, chốt hướng và bắt đầu xoay */
                 if (scan_distance_left_cm_x10 <= 0) {
                     avoid_turn_dir = 1;
                 } else if (scan_distance_right_cm_x10 <= 0) {
@@ -375,14 +391,13 @@ void Mode2_Obstacle_Update(uint8_t raw_state, uint8_t side_left, uint8_t side_ri
             break;
 
         case AVOID_PIVOT_OUT: {
-            /* PHA 1: XOAY TẠI CHỖ LẦN 1 (1s) */
             int pwm_l = (avoid_turn_dir > 0) ?  AVOID_PIVOT_SPEED : -AVOID_PIVOT_SPEED;
             int pwm_r = -pwm_l;
 
             Set_Motor_Outputs(pwm_l, pwm_r);
             PublishMotorLog(pwm_l, pwm_r);
 
-            if (++avoid_timer >= AVOID_PIVOT_CYCLES) {
+            if (++avoid_timer >= AVOID_PIVOT_OUT_CYCLES) {
                 avoid_state = AVOID_WAIT1;
                 avoid_timer = 0;
             }
@@ -390,7 +405,6 @@ void Mode2_Obstacle_Update(uint8_t raw_state, uint8_t side_left, uint8_t side_ri
         }
 
         case AVOID_WAIT1: {
-            /* PHA MỚI: DỪNG TĨNH 1 GIÂY ĐỂ ỔN ĐỊNH XE */
             Set_Motor_Outputs(0, 0);
             PublishMotorLog(0, 0);
 
@@ -402,7 +416,6 @@ void Mode2_Obstacle_Update(uint8_t raw_state, uint8_t side_left, uint8_t side_ri
         }
 
         case AVOID_FORWARD_SIDE:
-            /* PHA 2: TIẾN NGANG QUA VẬT CẢN (2s) */
             Set_Motor_Outputs(AVOID_SPEED, AVOID_SPEED);
             PublishMotorLog(AVOID_SPEED, AVOID_SPEED);
 
@@ -413,7 +426,6 @@ void Mode2_Obstacle_Update(uint8_t raw_state, uint8_t side_left, uint8_t side_ri
             break;
 
         case AVOID_WAIT2: {
-            /* PHA MỚI: DỪNG TĨNH 1 GIÂY TRƯỚC KHI XOAY VỀ */
             Set_Motor_Outputs(0, 0);
             PublishMotorLog(0, 0);
 
@@ -425,14 +437,13 @@ void Mode2_Obstacle_Update(uint8_t raw_state, uint8_t side_left, uint8_t side_ri
         }
 
         case AVOID_PIVOT_BACK: {
-            /* PHA 3: XOAY TẠI CHỖ NGƯỢC LẠI LẦN 2 (1s) */
             int pwm_l = (avoid_turn_dir > 0) ? -AVOID_PIVOT_SPEED : AVOID_PIVOT_SPEED;
             int pwm_r = -pwm_l;
 
             Set_Motor_Outputs(pwm_l, pwm_r);
             PublishMotorLog(pwm_l, pwm_r);
 
-            if (++avoid_timer >= AVOID_PIVOT_CYCLES) {
+            if (++avoid_timer >= AVOID_PIVOT_BACK_CYCLES) {
                 avoid_state = AVOID_FORWARD_REACQUIRE;
                 avoid_timer = 0;
             }
@@ -440,7 +451,6 @@ void Mode2_Obstacle_Update(uint8_t raw_state, uint8_t side_left, uint8_t side_ri
         }
 
         case AVOID_FORWARD_REACQUIRE: {
-            /* PHA 4: TIẾN TÌM LẠI LINE */
             int sensor_high_count = 0;
 
             Set_Motor_Outputs(AVOID_SPEED, AVOID_SPEED);
@@ -459,10 +469,19 @@ void Mode2_Obstacle_Update(uint8_t raw_state, uint8_t side_left, uint8_t side_ri
                 error = 0;
                 last_error = 0;
                 I_term = 0.0f;
+
+                /* KÍCH HOẠT THỜI GIAN MÙ VÀ XÓA RÁC DỮ LIỆU CŨ */
+                avoid_cooldown_timer = AVOID_COOLDOWN_TICKS;
+                last_distance_cm_x10 = -1;
+
             } else if (++avoid_timer >= AVOID_SAFETY_TIMEOUT) {
                 avoid_state = AVOID_NONE;
                 avoid_timer = 0;
                 line_detected = 0;
+
+                /* KÍCH HOẠT THỜI GIAN MÙ NẾU BỊ TIMEOUT */
+                avoid_cooldown_timer = AVOID_COOLDOWN_TICKS;
+                last_distance_cm_x10 = -1;
             }
             break;
         }
