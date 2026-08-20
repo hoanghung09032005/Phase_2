@@ -43,13 +43,27 @@ void Mode1_Update() {
         manual_l = 0;
         manual_r = 0;
     }
-    Set_Motor_Outputs(manual_l, manual_r);
 
+    /* BÙ TRỪ LỆCH MOTOR: áp dụng ĐÚNG hệ số MOTOR_RIGHT_COMPENSATION_PCT
+     * dùng chung với Mode 2 (định nghĩa duy nhất ở hardware.h) - bánh
+     * phải thực tế quay nhanh/mạnh hơn bánh trái là đặc tính PHẦN CỨNG,
+     * không phụ thuộc đang chạy Mode 1 hay Mode 2, nên phải bù giống hệt
+     * nhau ở cả 2 nơi. Trước đây Mode 1 gọi thẳng Set_Motor_Outputs()
+     * không qua bù, khiến xe lái tay bị xỉa lệch trong khi Mode 2 (sau
+     * khi thêm Set_Motors_Compensated() ở mode2_obstacle.c) đã đi thẳng
+     * đúng - 2 mode có "tính cách" lái khác nhau dù cùng 1 xe. */
+    int compensated_r = (manual_r * MOTOR_RIGHT_COMPENSATION_PCT) / 100;
+    Set_Motor_Outputs(manual_l, compensated_r);
+
+    /* Log lại giá trị PWM THẬT SỰ đã xuất ra động cơ (đã bù), không phải
+     * giá trị lệnh gốc manual_r - khớp đúng quy ước telemetry mà Mode 2
+     * đang dùng (mode2_obstacle.c cũng log log_pwm_r = compensated_pwm_r,
+     * xem Set_Motors_Compensated()), để GUI hiển thị PWM có cùng ý nghĩa
+     * ở cả 2 mode, không lẫn lộn "lệnh" với "thực tế xuất ra". */
     log_pwm_l = manual_l;
-    log_pwm_r = manual_r;
+    log_pwm_r = compensated_r;
     if (++manual_tele_count >= MANUAL_TELE_DIV) {
         manual_tele_count = 0;
         telemetry_ready = 1;
     }
 }
-
