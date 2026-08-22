@@ -1,3 +1,16 @@
+/**
+ * @file mode2_obstacle.c
+ * @brief Chế độ Bám line (PID) kết hợp Né vật cản (State Machine) và Xử lý ngã tư 90 độ.
+ *
+ * CÁC TÍNH NĂNG VÀ CẢI TIẾN CỐT LÕI:
+ * 1. Bù trừ phần cứng (Hardware Compensation): Khắc phục motor lệch pha.
+ * 2. PID Tuning: Tối ưu Kp, Kd để chống hiện tượng lắc lư (oscillating).
+ * 3. Góc vuông (Cornering): Dùng ngắt EXTI & Leaky Counter chống nhiễu. Có cơ chế
+ *    khóa quyền (Lock) để tránh xung đột (Race Condition) với hệ thống mất vạch (Lost-line).
+ * 4. Né vật cản (Closed-loop): Cơ chế "Tìm và Bắt dính" (Seek & Snap) dùng cảm biến
+ *    đóng vòng lặp điều khiển, triệt tiêu sai số vật lý do trượt bánh, pin yếu.
+ */
+
 #include "mode2_obstacle.h"
 #include "hardware.h"
 
@@ -37,8 +50,6 @@ static void Set_Motors_Compensated(int pwm_l, int pwm_r)
 
 /* ==================================================================
  * 2. THÔNG SỐ PID BÁM LINE
- * - Kp: Lực đánh lái. Đã giảm xuống 38.0f để bớt độ "nóng tính", chống lắc biên độ rộng.
- * - Kd: Lực cản (Damping). Đã tăng lên 150.0f làm phuộc nhún, dập tắt lắc tăn lăn.
  * ================================================================== */
 static float Kp = 40.0f;
 static float Ki = 0.0f;
@@ -49,21 +60,22 @@ static float Kd = 120.0f;
 #define DEFAULT_BASE_SPEED       350
 
 #define MAX_LOST_CYCLES          15      /* Ngưỡng timeout 150ms để nhận diện mất line */
-#define PIVOT_SPEED              300     /* PWM xoay tại chỗ khi tìm lại line bị mất */
+#define PIVOT_SPEED              350     /* PWM xoay tại chỗ khi tìm lại line bị mất */
 
 /* ==================================================================
  * 3. THÔNG SỐ NÉ VẬT CẢN (OBSTACLE AVOIDANCE)
- * Chiến thuật: Lách ra (0.4s) -> Tiến ngang (1.5s) -> Quặt về (0.8s) -> Tiến mù chờ chạm vạch.
  * ================================================================== */
 #define OBSTACLE_DISTANCE_X10    180     /* Ngưỡng kích hoạt né: 18cm */
-#define AVOID_SAFETY_TIMEOUT     300     /* Lưới an toàn 3s: Ngắt động cơ nếu chạy mãi không thấy vạch */
+#define AVOID_SAFETY_TIMEOUT     400     /* Lưới an toàn 4s: Ngắt động cơ nếu chạy mãi không thấy vạch */
 
-#define AVOID_PIVOT_SPEED         500    /* PWM xoay tại chỗ khi lách ra/quặt vào */
+#define AVOID_PIVOT_SPEED         700    /* PWM xoay tại chỗ khi lách ra/quặt vào */
+#define AVOID_ALIGN_SPEED         800    /* MỚI: PWM bơm mạnh hơn để thắng sức ỳ lúc nắn thẳng, chống "đì" */
 #define AVOID_SPEED               400    /* PWM tiến thẳng khi né */
 
-#define AVOID_PIVOT_OUT_CYCLES    40     /* Thời gian lách mũi xe ra ngoài (400ms) */
-#define AVOID_FORWARD_SIDE_CYCLES 150    /* Thời gian tiến song song với vật cản (1500ms) */
-#define AVOID_PIVOT_BACK_CYCLES   80     /* Thời gian quặt chéo mũi xe hướng về lại line (800ms) */
+#define AVOID_PIVOT_OUT_CYCLES    25     /* Thời gian lách mũi xe ra ngoài (250ms) */
+#define AVOID_FORWARD_SIDE_CYCLES 200    /* Thời gian tiến song song với vật cản (2s) */
+#define AVOID_PIVOT_BACK_CYCLES   35     /* Thời gian quặt chéo mũi xe hướng về lại line (350ms) */
+#define AVOID_REACQUIRE_MIN_TICKS 15     /* 150ms - đi thẳng tối thiểu ngần này TRƯỚC KHI cho phép chuyển sang ALIGN_LINE */
 #define AVOID_WAIT_CYCLES         100    /* Thời gian dừng tĩnh (1000ms) dập tắt quán tính giữa các pha */
 
 /* ==================================================================
@@ -176,6 +188,14 @@ typedef enum {
 static volatile AvoidState_t avoid_state = AVOID_NONE;
 static volatile int avoid_timer = 0;
 static volatile int avoid_turn_dir = 1;
+/* Hướng pivot của AVOID_ALIGN_LINE - CHỐT MỘT LẦN ngay lúc chuyển từ
+ * AVOID_FORWARD_REACQUIRE sang AVOID_ALIGN_LINE (xem đoạn code ở đó), rồi
+ * dùng cố định suốt cú pivot. KHÔNG đọc lại side_left/side_right mỗi tick
+ * trong lúc đang pivot - nếu làm vậy, mắt biên chớp tắt giữa lúc xoay có
+ * thể làm hướng xoay bị đảo qua đảo lại, xoay giật cục thay vì dứt khoát
+ * một chiều tới khi xong (giống cách CORNER_TURNING chốt corner_dir một
+ * lần lúc ARM, không tính lại mỗi tick). */
+static volatile int align_dir = 0;
 static int ping_counter = 0;
 static int16_t last_distance_cm_x10 = -1;
 static int16_t scan_distance_left_cm_x10 = -1;
@@ -192,7 +212,7 @@ void Mode2_Obstacle_Init(void)
 {
     line_detected = 0; I_term = 0.0f; error = 0; last_error = 0; lost_count = 0;
     last_turn_direction = 0; avoid_state = AVOID_NONE; avoid_timer = 0;
-    avoid_turn_dir = 1; avoid_cooldown_timer = 0; reacquire_confirm_count = 0;
+    avoid_turn_dir = 1; align_dir = 0; avoid_cooldown_timer = 0; reacquire_confirm_count = 0;
     ping_counter = 0; auto_tele_count = 0; airborne_count = 0;
     corner_state = CORNER_NONE; corner_dir = 0; corner_timer = 0;
     corner_confirm_count = 0; corner_pending_dir = 0;
@@ -503,8 +523,26 @@ void Mode2_Obstacle_Update(uint8_t raw_state, uint8_t side_left, uint8_t side_ri
             break;
 
         case AVOID_FORWARD_REACQUIRE: {
-            /* KỊCH BẢN SEEK (TÌM VẠCH): Chạy thẳng mù hướng chéo về phía line.
-             * Không dùng thời gian cố định, mà chạy tới khi nào cảm biến quét trúng line. */
+            /* KỊCH BẢN SEEK (TÌM VẠCH): Chạy thẳng mượt hướng chéo về phía
+             * line. Không dùng thời gian cố định, mà chạy tới khi nào
+             * mid-array (5 mắt giữa) thực sự chạm vạch.
+             *
+             * SỬA LẦN 2 (đã bỏ - gây giật cục): từng thêm bẻ lái nhẹ mỗi
+             * tick dựa theo side_left/side_right (AVOID_REACQUIRE_STEER_
+             * BIAS) để phản ứng sớm hơn. Nhưng mắt biên ở rìa vạch rất dễ
+             * chớp tắt qua lại giữa các tick 10ms liên tiếp lúc xe đang di
+             * chuyển - PWM vì vậy nhảy qua lại giữa "thẳng" và "lệch" liên
+             * tục, nhìn giống giật cục/rung nhẹ chứ không phải một cú bẻ
+             * mượt (xác nhận qua test thực tế).
+             * SỬA: bỏ hẳn phản ứng vi mô đó. Quay lại đi THẲNG MƯỢT trong
+             * suốt pha seek. Chỉ khi mid-array (5 mắt giữa) THỰC SỰ chạm
+             * vạch (sensor_high_count>=1) - tín hiệu đáng tin hơn hẳn mắt
+             * biên vì đó chính là vạch cần bám, không phải suy đoán - mới
+             * chốt chuyển sang pivot dứt khoát tại chỗ (AVOID_ALIGN_LINE),
+             * giống hệt tinh thần CORNER_TURNING: quyết định hướng MỘT LẦN
+             * lúc bắt đầu pivot (xem align_dir bên dưới), không tính lại
+             * mỗi tick giữa chừng - tránh hướng xoay bị đảo qua đảo lại
+             * nếu mắt biên chớp tắt trong lúc đang xoay. */
             int sensor_high_count = 0;
             Set_Motors_Compensated(AVOID_SPEED, AVOID_SPEED);
 
@@ -512,9 +550,28 @@ void Mode2_Obstacle_Update(uint8_t raw_state, uint8_t side_left, uint8_t side_ri
                 if ((raw_state >> i) & 1U) sensor_high_count++;
             }
 
-            /* Cần 2 nhịp tín hiệu liên tiếp (20ms) để xác nhận vạch, loại bỏ nhiễu xóc nảy */
-            if (sensor_high_count >= 1 || side_left || side_right) {
-                if (++reacquire_confirm_count >= 2) {
+            /* Chỉ dùng mid-array làm tín hiệu chốt - KHÔNG còn OR với
+             * side_left/side_right (mắt biên chỉ còn vai trò quyết định
+             * HƯỚNG pivot lúc chốt, xem bên dưới, không còn quyết định
+             * THỜI ĐIỂM chốt vì dễ chớp tắt gây chốt sớm/nhiễu). */
+            if (sensor_high_count >= 1) {
+                if (++reacquire_confirm_count >= 2 &&
+                    avoid_timer >= AVOID_REACQUIRE_MIN_TICKS) {
+                    /* Chốt hướng pivot NGAY TẠI ĐÂY, một lần duy nhất, dựa
+                     * trên mắt biên tại đúng thời điểm này - xem
+                     * AVOID_ALIGN_LINE để biết align_dir được dùng thế nào
+                     * trong suốt cú pivot (không đọc lại side sensor mỗi
+                     * tick nữa). */
+                    if (side_right && !side_left) {
+                        align_dir = -1;   /* mắt phải chạm trước = chúc quá đà sang phải -> xoay ra xa, về trái */
+                    } else if (side_left && !side_right) {
+                        align_dir = 1;    /* mắt trái chạm trước -> xoay ra xa, về phải */
+                    } else {
+                        /* Dự phòng: cả 2 mắt biên không cho tín hiệu rõ lúc
+                         * chốt - dùng lại avoid_turn_dir như phương án cũ. */
+                        align_dir = (avoid_turn_dir > 0) ? -1 : 1;
+                    }
+
                     avoid_state = AVOID_ALIGN_LINE;
                     avoid_timer = 0;
                     reacquire_confirm_count = 0;
@@ -532,22 +589,7 @@ void Mode2_Obstacle_Update(uint8_t raw_state, uint8_t side_left, uint8_t side_ri
         }
 
         case AVOID_ALIGN_LINE: {
-            /* KỊCH BẢN SNAP (BẮT DÍNH):
-             * Tự động xoay ép đầu xe thẳng thớm (song song) với vạch đen trước khi trả về PID.
-             * Giúp PID không bị văng lố do góc đâm chéo quá gắt.
-             * ĐÃ SỬA (xác nhận qua test thực tế - trước đó xe "xoay vòng"
-             * không dừng cho tới khi hết AVOID_SAFETY_TIMEOUT): dấu quay
-             * PHẢI khớp với AVOID_PIVOT_BACK (xoay TIẾP cùng chiều đã quặt
-             * về phía line), KHÔNG phải AVOID_PIVOT_OUT. Lý do hình học:
-             * ngay trước ALIGN_LINE, xe vừa PIVOT_BACK (quay NGƯỢC chiều
-             * PIVOT_OUT) rồi đi chéo (FORWARD_REACQUIRE) - lúc chạm vạch,
-             * đầu xe đang lệch đúng theo hướng của PIVOT_BACK so với line.
-             * Để "chỉnh thẳng lại" cần xoay TIẾP cùng chiều đó (hoàn tất
-             * nốt góc lệch), không phải đảo ngược về chiều PIVOT_OUT - bản
-             * cũ dùng nhầm dấu của PIVOT_OUT khiến xe xoay ra xa hướng
-             * đúng, không bao giờ bắt trúng 0x04 sạch sẽ, cứ xoay tới khi
-             * hết 3 giây mới bị ép dừng (nhìn giống "xoay vòng"). */
-            int pwm_l = (avoid_turn_dir > 0) ? -AVOID_PIVOT_SPEED : AVOID_PIVOT_SPEED;
+            int pwm_l = (align_dir > 0) ? AVOID_ALIGN_SPEED : -AVOID_ALIGN_SPEED;
             Set_Motors_Compensated(pwm_l, -pwm_l);
 
             /* Dừng xoay khi chính xác mắt giữa (0x04) ngậm được vạch đen */
