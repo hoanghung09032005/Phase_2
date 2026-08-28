@@ -1,35 +1,47 @@
 /**
  * @file mode3_follow.c
- * @brief Mode 3: Bam vat the - LOCK (full scan) + TRACK (cua so hep, re-center)
+ * @brief Mode 3: Bam vat the - LOCK (quet tho toan dai) + TRACK (quet min,
+ *        cua so hep, tu re-center)
  *
- * Kien truc:
+ * KIEN TRUC
+ * ---------
+ *  LOCK  : quet TOAN DAI 30->150 do, buoc LOCK_SCAN_STEP_DEG (tho hon
+ *          TRACK vi chi can tim so bo huong vat, khong can chinh xac).
+ *          Dung khi moi vao mode hoac sau khi mat dau vat qua lau.
  *
- *  LOCK  : quet toan dai 30 -> 150 do, step 15 do (9 diem), moi diem do 3 lan
- *          + median. Dung de TIM vat lan dau hoac sau khi mat dau.
+ *  TRACK : quet 1 CUA SO HEP quanh track_center_angle, buoc
+ *          TRACK_WINDOW_STEP_DEG (min hon, de bam chinh xac). Moi vong
+ *          xong RE-CENTER cua so ngay tai goc vua tim duoc, khong giu co
+ *          dinh - tranh bi "dinh" khi vat troi tu tu.
+ *          Mat vat lien tiep TRACK_LOST_LIMIT vong -> tu quay ve LOCK.
  *
- *  TRACK : chi quet mot cua so hep 5 diem (step van 15 do, khong doi do
- *          phan giai) quanh track_center_angle. Moi vong xong se RE-CENTER
- *          cua so ngay tai goc gan nhat vua tim duoc - day la diem khac biet
- *          voi ban ALIGN cu (ban cu giu window co dinh quanh goc CU nen bi
- *          "dinh" khi vat troi tu tu).
+ * DIEU KHIEN DONG CO (Update_Follow_Motor) - 4 UU TIEN THEO THU TU, khong
+ * bao gio 2 hanh dong cung luc:
+ *   1. Khoang cach trong vung [STOP_NEAR, STOP_FAR] -> DUNG HAN, bat ke
+ *      dang lech goc bao nhieu (vat chi can nam tren cung 1 vong tron
+ *      ban kinh quanh cam bien).
+ *   2. Con lech goc va CHUA dung luot nhich cua vong quet nay -> xoay
+ *      tai cho 1 CU (CORRECT_PIVOT -> WAIT), THOI LUONG TY LE THEO SO
+ *      BUOC LECH (lech nhieu buoc thi nhich lau hon, co tran MAX).
+ *   3. Da dung het luot nhich ma VAN CON lech -> DUNG IM CHO (khong
+ *      tien/lui) - tranh xe di CHEO sai huong. Cho vong quet moi mang ve
+ *      error tuoi roi moi nhich tiep.
+ *   4. Da THANG HUONG that su (eff_error == 0) -> TIEN/LUI THANG.
+ * 2 banh LUON nhan PWM cung do lon (chi khac dau khi xoay) - tranh cong
+ * don turn+forward ra 1 gia tri qua nho o 1 ben gay "1 banh quay 1 banh
+ * khong" lam xe tu xoay ngoai y muon.
  *
- *          Neu TRACK khong thay vat hop le lien tiep TRACK_LOST_LIMIT vong
- *          thi tu dong quay ve LOCK de quet lai toan dai.
+ * KHOA QUET LUC DANG XOAY (xem Update_Ultrasonic): switch quet CHI duoc
+ * chay khi correct_state == CORRECT_NONE (dang dung im hoac dang di
+ * thang). Trong luc CORRECT_PIVOT/CORRECT_WAIT, khong Servo_SetAngle/
+ * HCSR04_RequestMeasurement moi nao duoc phat - loai bo nguyen nhan sieu
+ * am doc sai do rung than xe/servo tro giua luc chassis dang quay.
  *
- * MOTOR: da noi vao Update_Follow_Motor() - xe chi chay khi dang o
- *        MODE_TRACK va vua co best_distance hop le. 3 UU TIEN THEO THU TU
- *        (khong bao gio trong 2 hanh dong cung 1 tick):
- *          1. Neu khoang cach nam trong vung dung [STOP_NEAR,STOP_FAR] ->
- *             DUNG HAN, BAT KE vat dang lech trai/phai the nao (vat chi
- *             can nam tren cung tron ban kinh do quanh cam bien).
- *          2. Neu chua dung va con lech goc ro ret -> XOAY TAI CHO (2
- *             banh cung do lon PWM, nguoc chieu), KHONG tien/lui.
- *          3. Neu da thang huong va chua dung -> TIEN/LUI THANG (2 banh
- *             cung 1 gia tri PWM, khong xoay).
- *        Thiet ke nay dam bao 2 banh LUON nhan PWM cung do lon (chi khac
- *        dau khi xoay) - tranh truong hop cong don turn+forward ra 1 gia
- *        tri qua nho o 1 ben, duoi nguong dong co thuc su quay noi, gay
- *        "1 banh quay 1 banh khong" lam xe tu xoay ngoai y muon.
+ * DANH DOI: moi vong quet chi sinh dung 1 lan nhich (khong bypass lien
+ * tuc) -> phan ung voi goc lech lon can vai vong quet de hoi tu, cham
+ * hon ly thuyet nhung DOI LAI dam bao KHONG BAO GIO xoay lien tuc khong
+ * dung va KHONG BAO GIO doc sieu am trong luc dang xoay. Uu tien dung
+ * huong/nhan vat truoc, toc do la thu yeu.
  */
 
 #include "mode3_follow.h"
@@ -47,46 +59,38 @@
 
 
 /* ================================================================
- * LOCK - quet toan dai
+ * LOCK - quet tho toan dai, chi de TIM so bo huong vat
  *
- * 30,45,60,75,90,105,120,135,150 => 9 diem
- * ================================================================ */
-
-#define SCAN_STEP_DEG             15
-
+ * [SUA] Buoc quet rieng cho LOCK, TACH KHOI TRACK_WINDOW_STEP_DEG. Vat
+ * be rong ~10cm nen khong can quet day 15 do (9 diem) nhu truoc - 20 do
+ * (7 diem: 30,50,70,90,110,130,150) giam ~22% thoi gian LOCK ma van du
+ * dac de khong lot vat qua sau nay TRACK se tu re-center chinh xac lai.
+ * Neu thuc te van bi bo sot vat hep, giam LOCK_SCAN_STEP_DEG xuong lai
+ * 15 truoc khi nghi ngo cho khac. */
+#define LOCK_SCAN_STEP_DEG        20
 #define SCAN_POINT_COUNT \
-    (((SERVO_TRACK_MAX_DEG - SERVO_TRACK_MIN_DEG) / SCAN_STEP_DEG) + 1)
+    (((SERVO_TRACK_MAX_DEG - SERVO_TRACK_MIN_DEG) / LOCK_SCAN_STEP_DEG) + 1)
 
 #define SERVO_SETTLE_TICKS         25   /* LOCK: servo nhay xa, can settle lau */
 #define MEASURE_COUNT              3    /* LOCK: 3 lan do + median */
 
 
 /* ================================================================
- * TRACK - cua so hep quanh track_center_angle
- *
- * QUAN TRONG: giu nguyen do phan giai 15 do (khong tang step len 30 do),
- * chi tang SO DIEM (5 diem) de mo rong be rong cua so. Neu tang step,
- * khe ho giua 2 diem do se lon hon goc mo chum tia HC-SR04 tai khoang
- * cach xa, de bo sot vat hep (chai nuoc, coc).
+ * TRACK - cua so hep quanh track_center_angle, quet min de bam chinh xac
  * ================================================================ */
 
-#define TRACK_WINDOW_POINTS        5    /* step 15 do => cua so rong 60 do */
+#define TRACK_WINDOW_POINTS        3    /* cua so rong 30 do (3 x 15) */
 #define TRACK_WINDOW_STEP_DEG      15
 #define TRACK_LOST_LIMIT           2    /* so vong lien tiep khong thay vat truoc khi ve LOCK */
-#define TRACK_SETTLE_TICKS         10   /* TRACK: servo nhich it, settle nhanh hon */
-#define TRACK_MEASURE_COUNT        1    /* TRACK: 1 lan do/diem, khong median */
+#define TRACK_SETTLE_TICKS         6
+#define TRACK_MEASURE_COUNT        1
 
 
 /* ================================================================
  * HC-SR04
  * ================================================================ */
 
-/* [SUA] Tang tam phat hien tu 30 -> 40cm: xe chay nhanh co the "vut qua"
- * vat truoc khi vong quet servo (~750ms/vong) kip nhan ra, dan den mat
- * dau vat mac du vat van con trong tam mat. Tang tam giup TRACK giu duoc
- * vat lau hon o toc do cao. */
-#define FOLLOW_MAX_DIST_CM        40
-
+#define FOLLOW_MAX_DIST_CM        40    /* tam phat hien - du de TRACK khong "vut qua" vat o toc do cao */
 #define PING_WAIT_TICKS            5    /* dung chung cho ca LOCK va TRACK */
 
 
@@ -98,90 +102,55 @@
 #define FOLLOW_TURN_SPEED          400
 #define FOLLOW_MAX_PWM             700
 
-/* [SUA] Doi tu cong thuc ty le (dist_err * KP) sang 3 VUNG KHOANG CACH
- * CO DINH. Ly do: voi FOLLOW_MAX_DIST_CM gioi han dist_err toi da, PWM
- * "forward" truoc day gan nhu luon bi clamp ve dung 1 gia tri san
- * (FOLLOW_MIN_MOVE_PWM) trong toan bo dai khoang cach thuc te co the
- * xay ra - nghia la "ty le" chi la hinh thuc, khong tao ra khac biet
- * thuc chat.
- *
- * 3 vung, moi vung 1 toc do PWM co dinh:
- *   dist <  FOLLOW_STOP_NEAR_CM              -> LUI  (FOLLOW_RETREAT_SPEED)
- *   FOLLOW_STOP_NEAR_CM..FOLLOW_STOP_FAR_CM  -> DUNG (pwm = 0), BAT KE goc
- *   dist >  FOLLOW_STOP_FAR_CM                -> TIEN (FOLLOW_APPROACH_SPEED)
- *
- * Khong co truong hop dist am/loi lot vao day: HCSR04_GetDistance tra ve
- * gia tri khong hop le (<=0) da bi loc bo o ROUND_MEASURE_WAIT (xem
- * "dist > 0 && dist <= FOLLOW_MAX_DIST_CM"), nen best_distance khi vao
- * toi day luon la mot php do THAT trong khoang hop le. Truong hop mat
- * hoan toan tin hieu (khong do duoc) da duoc panic_reverse_active xu ly
- * RIENG o dau ham nay, khong lien quan gi den 3 vung o duoi. */
+/* 3 vung khoang cach co dinh (khong dung cong thuc ty le - de bi clamp
+ * ve 1 gia tri co dinh trong toan dai thuc te, "ty le" chi la hinh thuc):
+ *   dist <  STOP_NEAR  -> LUI  (FOLLOW_RETREAT_SPEED)
+ *   STOP_NEAR..STOP_FAR -> DUNG (day la "khoang cach an toan de xe dung
+ *                          cach vat", doc lap voi logic xoay o duoi)
+ *   dist >  STOP_FAR    -> TIEN (FOLLOW_APPROACH_SPEED) */
 #define FOLLOW_STOP_NEAR_CM        7
 #define FOLLOW_STOP_FAR_CM         12
-
 #define FOLLOW_APPROACH_SPEED      300
-/* Lui hoi manh hon tien: nguoi dieu khien vat co the day vat toi gan xe
- * nhanh hon toc do xe tu tien toi, nen can phan ung nhanh hon khi lui de
- * tranh bi dam/ep sat. Neu thuc te lui qua giat, ha xuong gan bang
- * FOLLOW_APPROACH_SPEED. */
-#define FOLLOW_RETREAT_SPEED       320
+#define FOLLOW_RETREAT_SPEED       320   /* lui hoi manh hon tien - vat co the bi day toi nhanh hon xe tu tien */
 
 /* ================================================================
- * PANIC REVERSE
+ * PANIC REVERSE - mat vat dot ngot ngay sau khi vua do rat gan
  * ================================================================ */
 #define FOLLOW_PANIC_DIST_CM       8
 #define FOLLOW_PANIC_REVERSE_PWM   300
 #define FOLLOW_PANIC_TICKS_LIMIT   30
 
-/*
- * FOLLOW_ANGLE_DEADZONE_DEG: vung chet cho error (do lech goc servo).
- * Goc servo chi co do phan giai SCAN_STEP_DEG/TRACK_WINDOW_STEP_DEG
- * (15 do) - moi vong TRACK re-scan, cua so do "hunting" qua lai quanh
- * huong that cua vat (vd 75/90/105) DU VAT DUNG YEN, chi vi sai so
- * luong tu hoa cua servo/HC-SR04. Neu khong loc, moi lan hunting nhu
- * vay se kich hoat xoay (xem UU TIEN 2 trong Update_Follow_Motor) du
- * vat dung yen. Coi |error| <= 1 buoc quet la "dang thang", khong xoay -
- * chi xoay that su khi vat lech ro rang (>= 2 buoc quet).
- *
- * SUA LOI (phat hien khi review lai - dieu kien bien cu la NO-OP): ban
- * truoc dung so sanh CHAT (>  / <), vi error CHI CO THE la boi so cua
- * SCAN_STEP_DEG (15) - AngleAtIndex() luon cong/tru boi so 15 vao mot
- * moc cung la boi so 15 (track_center_angle khoi tao = 90). Voi
- * FOLLOW_ANGLE_DEADZONE_DEG=15, dieu kien "> -15 && < 15" CHI dung voi
- * error=0 (von di da bang 0) - moi gia tri thuc te khac (+-15, +-30,...)
- * deu KHONG lot qua dieu kien nay, nen eff_error khong bao gio thuc su bi
- * ep ve 0 ngoai truong hop no da la 0 san. Doi sang so sanh BAO GOM BIEN
- * (>= / <=) de +-15 (dung 1 buoc quet) cung duoc coi la "dang thang" -
- * dung y do that su cua deadzone nay. */
-#define FOLLOW_ANGLE_DEADZONE_DEG  SCAN_STEP_DEG
+/* Vung chet cho error: goc servo chi co do phan giai
+ * TRACK_WINDOW_STEP_DEG nen moi vong re-scan de "hunting" +-1 buoc quet
+ * du vat dung yen (sai so luong tu hoa servo/HC-SR04). Dung so sanh
+ * >=/<= (bao gom bien) de dung 1 buoc quet cung duoc coi la "dang
+ * thang", tranh xoay vo ich vi sai so do. */
+#define FOLLOW_ANGLE_DEADZONE_DEG  TRACK_WINDOW_STEP_DEG
 
-/*
- * SUA (xoay vong tai cho khi vat o goc cheo): ban truoc xoay LIEN TUC o
- * FOLLOW_TURN_SPEED trong SUOT ca vong quet TRACK (~TRACK_WINDOW_POINTS x
- * (TRACK_SETTLE_TICKS + PING_WAIT_TICKS) tick, ~500-750ms) truoc khi
- * eff_error duoc cap nhat lai o FinishRound(). Day la kieu dieu khien
- * bang-bang voi do tre lay mau (dead time) rat lon so voi toc do xoay
- * that cua xe - vat cang lech goc nhieu (cang "cheo"), thoi gian xoay
- * full toc cang lau, xe cang de XOAY QUA DA (overshoot) khoi huong that
- * cua vat. Vong quet ke tiep lai thay vat lech sang PHIA DOI DIEN, xoay
- * nguoc lai full toc, roi lai qua da tiep - tao vong lap dao dong khong
- * tat = trieu chung "xoay vong tai cho" da quan sat duoc.
+/* Moi vong quet chi cho phep DUNG 1 lan nhich xoay (khong bypass lien
+ * tuc) de tranh xoay khong dung han va tranh doc sieu am luc dang xoay
+ * (xem giai thich day du o dinh file).
  *
- * SUA: ap dung dung pattern da chung minh hoat dong tot o mode2_avoid.c
- * (AVOID_PIVOT_OUT -> AVOID_WAIT1): thay vi xoay lien tuc theo error CU
- * trong ca vong quet, chi cho phep xoay 1 CU "NHICH" NGAN CO DINH THOI
- * GIAN (khong phu thuoc do lon error), sau do BAT BUOC DUNG HAN de dap
- * quan tinh truoc khi cho phep vong quet ke tiep do lai va quyet dinh co
- * nhich tiep hay khong. Nho vay, moi vong quet co the sinh toi da 1 cu
- * nhich nho thay vi 1 cu xoay lon keo dai het ca vong - loi giai tu
- * nhien theo tung buoc nho thay vi 1 cu xoay de qua da. */
-#define TRACK_CORRECT_PIVOT_TICKS  4    /* xoay ~40ms/lan, KHONG doi theo do lon error */
-#define TRACK_CORRECT_WAIT_TICKS   5    /* dung han ~50ms dap quan tinh truoc khi cho
-                                          * vong quet ke tiep do lai error MOI */
+ * [SUA] THOI LUONG nhich TY LE THEO SO BUOC LECH thay vi co dinh: lech
+ * cang nhieu buoc quet (|error| cang lon), nhich 1 lot cang lau - nho
+ * vay vat lech 45-60 do (2-3 buoc) chi can 1 lan nhich la gan ve thang,
+ * thay vi phai cho 2-3 vong quet lien tiep (moi vong TRACK ~400-500ms,
+ * LOCK ~vai giay) moi xoay du - day chinh la nguyen nhan gay cam giac
+ * "giat nhich tai cho lau khong thay di" da quan sat duoc.
+ * Cong thuc: ticks = BASE + (so_buoc_lech - 1) * PER_STEP, gioi han tran
+ * o MAX de tranh 1 cu xoay qua dai ma khong co phan hoi cam bien nao xen
+ * giua (dead-reckoning cang lau cang de xoay qua da neu vat vua dich
+ * chuyen trong luc xoay). Van la DUNG 1 CU CO DINH THOI GIAN/vong, khong
+ * phai xoay lien tuc - 2 dam bao an toan cu (1 nhich/vong, khoa quet luc
+ * xoay) khong doi. */
+#define TRACK_CORRECT_PIVOT_TICKS_BASE      6    /* ~60ms cho dung 1 buoc lech (truong hop nho nhat) */
+#define TRACK_CORRECT_PIVOT_TICKS_PER_STEP  4    /* +~40ms cho MOI buoc lech vuot qua buoc dau */
+#define TRACK_CORRECT_PIVOT_TICKS_MAX       20   /* tran ~200ms - vuot qua muc nay se cho vong quet ke tiep sua tiep thay vi xoay them */
+#define TRACK_CORRECT_WAIT_TICKS            3    /* dung han dap quan tinh sau khi nhich, TRUOC KHI cho quet lai */
 
 
 /* ================================================================
- * AI MODE
+ * AI MODE (du phong cho huong phat trien nhan dien qua camera sau nay)
  * ================================================================ */
 
 #define AI_FOLLOW_DEADZONE_X       10
@@ -212,8 +181,6 @@ typedef enum
 
 } FollowState;
 
-/* State cho co che "nhich ngan roi dung han" khi sua goc lech - xem giai
- * thich day du o dinh nghia TRACK_CORRECT_PIVOT_TICKS/WAIT_TICKS o tren. */
 typedef enum
 {
     CORRECT_NONE = 0,
@@ -259,6 +226,16 @@ static volatile int prev_out_r = 0;
 static volatile CorrectState_t correct_state = CORRECT_NONE;
 static volatile int correct_timer = 0;
 static volatile int correct_dir = 0;
+/* So tick can xoay cho LAN NHICH HIEN TAI - tinh 1 lan duy nhat ngay luc
+ * bat dau CORRECT_PIVOT (ty le theo so buoc lech tai thoi diem do), giu
+ * nguyen khong doi cho toi khi lan nhich nay ket thuc. */
+static volatile int correct_pivot_target_ticks = 0;
+
+/* Da dung luot nhich (1 cu PIVOT->WAIT) cua VONG QUET HIEN TAI hay chua.
+ * Reset ve 0 DUY NHAT trong FinishRound() (moi khi co error tuoi that su
+ * tu 1 vong quet MOI). Khi =1, khong duoc kich hoat them nhich nao nua
+ * trong cung vong - neu van con lech, roi vao UU TIEN 3 (dung im cho). */
+static volatile uint8_t round_pivot_used = 0;
 
 
 extern volatile int error;
@@ -304,7 +281,7 @@ static int AngleAtIndex(int idx)
 
     if (follow_mode == MODE_LOCK)
     {
-        angle = SERVO_TRACK_MIN_DEG + idx * SCAN_STEP_DEG;
+        angle = SERVO_TRACK_MIN_DEG + idx * LOCK_SCAN_STEP_DEG;
     }
     else
     {
@@ -353,6 +330,8 @@ void Mode3_Follow_Init(void)
     correct_state = CORRECT_NONE;
     correct_timer = 0;
     correct_dir = 0;
+    correct_pivot_target_ticks = 0;
+    round_pivot_used = 0;
 
     error = 0;
 
@@ -398,7 +377,7 @@ static void FinishRound(void)
             if (scan_dist[i] > 0 && scan_dist[i] < found_distance)
             {
                 found_distance = scan_dist[i];
-                found_angle = SERVO_TRACK_MIN_DEG + i * SCAN_STEP_DEG;
+                found_angle = SERVO_TRACK_MIN_DEG + i * LOCK_SCAN_STEP_DEG;
             }
         }
 
@@ -472,6 +451,11 @@ static void FinishRound(void)
     debug_follow_mode = (int)follow_mode;
 
     error = SERVO_TRACK_CENTER_DEG - best_angle;
+
+    /* Vong quet MOI vua hoan tat, error vua duoc lam moi that su -> cho
+     * phep Update_Follow_Motor() sinh ra DUNG 1 lan nhich moi (neu can)
+     * cho vong nay. */
+    round_pivot_used = 0;
 }
 
 
@@ -481,8 +465,7 @@ static void Update_Follow_Motor(int *pwm_l, int *pwm_r)
     int forward;
     int eff_error;
 
-    /* [SUA] Panic reverse: PWM co dinh, khong RateLimit - ly do giong
-     * 2 nhanh TURN/DRIVE ben duoi (xem giai thich chi tiet o do). */
+    /* Panic reverse: PWM co dinh, gianh quyen dieu khien hoan toan. */
     if (panic_reverse_active)
     {
         *pwm_l = -FOLLOW_PANIC_REVERSE_PWM;
@@ -491,11 +474,9 @@ static void Update_Follow_Motor(int *pwm_l, int *pwm_r)
         prev_out_l = *pwm_l;
         prev_out_r = *pwm_r;
 
-        /* Huy mot cu "nhich" dang do dang (neu co) - panic reverse gianh
-         * quyen dieu khien hoan toan, khong de state cu tu UU TIEN 2 lam
-         * sai lech hanh vi khi quay lai TRACK sau nay. */
         correct_state = CORRECT_NONE;
         correct_timer = 0;
+        round_pivot_used = 0;
 
         if (++panic_reverse_ticks >= FOLLOW_PANIC_TICKS_LIMIT)
         {
@@ -519,17 +500,11 @@ static void Update_Follow_Motor(int *pwm_l, int *pwm_r)
 
         correct_state = CORRECT_NONE;
         correct_timer = 0;
+        round_pivot_used = 0;
         return;
     }
 
-    /* [SUA] UU TIEN 1 - VUNG DUNG BAT KE GOC LECH:
-     * Vat duoc coi la "da bam duoc" mien khoang cach nam trong
-     * [FOLLOW_STOP_NEAR_CM, FOLLOW_STOP_FAR_CM], BAT KE vat dang lech
-     * trai/phai bao nhieu - noi cach khac, vat chi can nam tren CUNG
-     * TRON co ban kinh trong khoang do, tam la cam bien sieu am, la du
-     * de dung han, khong xoay them de "can chinh" nua. Kiem tra dieu
-     * kien nay TRUOC va return NGAY, khong de eff_error/turn ben duoi
-     * co co hoi chen vao. */
+    /* UU TIEN 1 - vung dung an toan, bat ke goc lech. */
     if (best_distance >= FOLLOW_STOP_NEAR_CM && best_distance <= FOLLOW_STOP_FAR_CM)
     {
         *pwm_l = 0;
@@ -539,48 +514,34 @@ static void Update_Follow_Motor(int *pwm_l, int *pwm_r)
 
         correct_state = CORRECT_NONE;
         correct_timer = 0;
+        round_pivot_used = 0;
         return;
     }
 
     eff_error = error;
 
-    /* SUA LOI (xem giai thich day du o dinh file, dinh nghia
-     * FOLLOW_ANGLE_DEADZONE_DEG): doi sang so sanh BAO GOM BIEN (>= / <=)
-     * thay vi so sanh CHAT (> / <) - voi so sanh chat cu, dieu kien nay
-     * la NO-OP vi error luon la boi so cua 15, khong bao gio roi vao
-     * khoang mo (-15, 15) tru dung 0. */
     if (eff_error >= -FOLLOW_ANGLE_DEADZONE_DEG && eff_error <= FOLLOW_ANGLE_DEADZONE_DEG)
     {
         eff_error = 0;
     }
 
-    /* [SUA - chong xoay vong tai cho khi vat o goc cheo] UU TIEN 2 -
-     * XOAY TAI CHO THEO KIEU "NHICH NGAN RIENG BIET", khong con xoay
-     * LIEN TUC suot ca vong quet nua.
-     *
-     * Ban truoc: he "xoay lien tuc dua tren error CU" la kieu dieu khien
-     * bang-bang voi do tre lay mau lon (~500-750ms/vong quet TRACK) -
-     * vat cang lech goc nhieu, thoi gian xoay full toc cang lau, xe cang
-     * de xoay qua da (overshoot) khoi huong that. Vong quet ke tiep lai
-     * thay vat lech sang phia doi dien, xoay nguoc lai full toc, roi lai
-     * qua da tiep -> vong lap dao dong khong tat = "xoay vong tai cho".
-     *
-     * Sua: ap dung dung pattern da chung minh on dinh o mode2_avoid.c
-     * (AVOID_PIVOT_OUT -> AVOID_WAIT1) - tach XOAY va DUNG thanh 2 buoc
-     * RIENG BIET, gioi han THOI GIAN CO DINH (khong phu thuoc do lon
-     * error):
-     *   CORRECT_PIVOT: xoay dung TRACK_CORRECT_PIVOT_TICKS tick (~40ms)
-     *                  roi BAT BUOC chuyen sang CORRECT_WAIT, du error
-     *                  con lon hay nho - khong bao gio xoay lien tuc qua
-     *                  1 "nhich".
-     *   CORRECT_WAIT : DUNG HAN (PWM=0) dung TRACK_CORRECT_WAIT_TICKS
-     *                  tick (~50ms) de dap tat quan tinh bam/banh xe
-     *                  truoc khi cho vong quet ke tiep do lai error MOI.
-     * Neu sau khi do lai van con lech, co che nay lai tu kich hoat 1 cu
-     * nhich moi - tao hoi tu dan theo tung buoc nho thay vi 1 cu xoay
-     * lon de qua da. */
-    if (correct_state == CORRECT_NONE && eff_error != 0)
+    /* UU TIEN 2 - xoay tai cho DUNG 1 cu ngan/vong quet, THOI LUONG TY LE
+     * theo so buoc lech (xem giai thich day du o dinh nghia
+     * TRACK_CORRECT_PIVOT_TICKS_BASE/PER_STEP/MAX o tren dau file). */
+    if (correct_state == CORRECT_NONE && eff_error != 0 && !round_pivot_used)
     {
+        int abs_err = (eff_error < 0) ? -eff_error : eff_error;
+        int steps = abs_err / FOLLOW_ANGLE_DEADZONE_DEG;
+
+        if (steps < 1) steps = 1;
+
+        correct_pivot_target_ticks = TRACK_CORRECT_PIVOT_TICKS_BASE
+                                    + (steps - 1) * TRACK_CORRECT_PIVOT_TICKS_PER_STEP;
+        if (correct_pivot_target_ticks > TRACK_CORRECT_PIVOT_TICKS_MAX)
+        {
+            correct_pivot_target_ticks = TRACK_CORRECT_PIVOT_TICKS_MAX;
+        }
+
         correct_state = CORRECT_PIVOT;
         correct_timer = 0;
         correct_dir = (eff_error > 0) ? 1 : -1;
@@ -596,7 +557,7 @@ static void Update_Follow_Motor(int *pwm_l, int *pwm_r)
         prev_out_l = *pwm_l;
         prev_out_r = *pwm_r;
 
-        if (++correct_timer >= TRACK_CORRECT_PIVOT_TICKS)
+        if (++correct_timer >= correct_pivot_target_ticks)
         {
             correct_state = CORRECT_WAIT;
             correct_timer = 0;
@@ -615,22 +576,33 @@ static void Update_Follow_Motor(int *pwm_l, int *pwm_r)
 
         if (++correct_timer >= TRACK_CORRECT_WAIT_TICKS)
         {
-            /* Xong 1 "nhich" - tro ve CORRECT_NONE de vong quet KE TIEP
-             * (voi error MOI, khong phai error cu) quyet dinh co can
-             * nhich them lan nua hay khong. */
+            /* Xong 1 nhich duy nhat cua vong nay - khong nhich them cho
+             * toi khi FinishRound() mang ve error tuoi. Tro ve
+             * CORRECT_NONE de Update_Ultrasonic() mo khoa lai qua trinh
+             * quet. */
             correct_state = CORRECT_NONE;
             correct_timer = 0;
+            round_pivot_used = 1;
         }
 
         return;
     }
 
-    /* correct_state == CORRECT_NONE va eff_error == 0 -> da thang huong,
-     * roi xuong UU TIEN 3 de tien/lui thang. */
+    /* UU TIEN 3 - da dung het luot nhich ma VAN CON lech -> dung im cho,
+     * TUYET DOI khong tien/lui (tranh di cheo sai huong). correct_state
+     * da la CORRECT_NONE nen quet duoc mo khoa, se som mang ve error moi. */
+    if (eff_error != 0)
+    {
+        *pwm_l = 0;
+        *pwm_r = 0;
 
-    /* [SUA] UU TIEN 3 - TIEN/LUI THANG (da het lech goc, khong con trong
-     * vung dung): 2 banh nhan CUNG 1 gia tri PWM co dinh, khong co thanh
-     * phan xoay nao cong vao. */
+        prev_out_l = 0;
+        prev_out_r = 0;
+
+        return;
+    }
+
+    /* UU TIEN 4 - da thang huong that su -> tien/lui thang. */
     forward = (best_distance > FOLLOW_STOP_FAR_CM) ? FOLLOW_APPROACH_SPEED : -FOLLOW_RETREAT_SPEED;
 
     *pwm_l = forward;
@@ -643,6 +615,18 @@ static void Update_Follow_Motor(int *pwm_l, int *pwm_r)
 
 static void Update_Ultrasonic(int *pwm_l, int *pwm_r)
 {
+    /* Goi dong co TRUOC, roi moi xet co cho quet/do tiep tuc khong - dam
+     * bao khoa quet NGAY LAP TUC trong chinh tick chuyen sang
+     * CORRECT_PIVOT, khong lot 1 tick nao. Quet CHI duoc chay khi
+     * correct_state == CORRECT_NONE (dang dung im hoac dang di thang) -
+     * xem giai thich day du o dinh file. */
+    Update_Follow_Motor(pwm_l, pwm_r);
+
+    if (correct_state != CORRECT_NONE)
+    {
+        return;
+    }
+
     switch (follow_state)
     {
         case ROUND_SET_ANGLE:
@@ -789,8 +773,6 @@ static void Update_Ultrasonic(int *pwm_l, int *pwm_r)
             break;
         }
     }
-
-    Update_Follow_Motor(pwm_l, pwm_r);
 }
 
 
